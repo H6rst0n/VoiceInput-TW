@@ -15,6 +15,8 @@ import sherpa_onnx
 import sounddevice as sd
 from opencc import OpenCC
 from desktop_input import Caption, Hotkey, Paste
+from comtypes import COMError
+from inline_input import InlineInput
 from models import prepare
 from languages import NAMES, STREAMING, decode_hints, load_selection, permits_text, preview_text, save_selection
 
@@ -263,7 +265,9 @@ class Window:
         self.target = None
         self.parts = []
         self.notice = ""
-        self.caption = Caption()
+        self.caption = Caption(HOME_DIR / "字幕位置.json")
+        self.inline = None
+        self.interrupted = ""
         self.paste = Paste(self.caption.hwnd)
         self.caption_timer = None
         self.hotkey = Hotkey(self.events)
@@ -293,6 +297,9 @@ class Window:
         self.language_button.pack(side="left", padx=(0, 8))
         self.review = ttk.Checkbutton(bar, text="離線複核", variable=self.refine)
         self.review.pack(side="left")
+        self.inline_enabled = tk.BooleanVar(value=True)
+        self.inline_option = ttk.Checkbutton(frame, text="在支援的輸入框內即時顯示", variable=self.inline_enabled)
+        self.inline_option.pack(anchor="w", pady=(6, 0))
         ttk.Button(bar, text="複製全文", command=self.copy).pack(side="right")
         ttk.Label(frame, textvariable=self.state, wraplength=580).pack(anchor="w", pady=(12, 4))
         ttk.Label(frame, textvariable=self.live, foreground="#085e64",
@@ -385,7 +392,7 @@ class Window:
             self.stop.set()
             self.button.configure(state="disabled")
             self.state.set("正在收尾…")
-            if self.target:
+            if self.target and not self.inline:
                 self.caption.display(self.target, "正在完成辨識…")
             return
         if self.caption_timer:
@@ -393,15 +400,18 @@ class Window:
             self.caption_timer = None
         self.caption.hide()
         self.target = target if target and target.external else None
+        self.inline = InlineInput.open(self.target, self.paste) if self.inline_enabled.get() else None
+        self.interrupted = ""
         self.parts = []
         self.notice = ""
         self.live.set("")
-        if self.target:
+        if self.target and not self.inline:
             self.caption.display(self.target, "正在準備麥克風…")
         self.stop = threading.Event()
         self.dictionary.configure(state="disabled")
         self.language_button.configure(state="disabled")
         self.review.configure(state="disabled")
+        self.inline_option.configure(state="disabled")
         self.text.configure(state="disabled")
         self.button.configure(text="停止並修改  F8")
         self.state.set("正在準備麥克風與模型…")
@@ -425,25 +435,32 @@ class Window:
 
     def poll(self):
         self.paste.restore()
+        batch = []
         while not self.events.empty():
-            kind, value = self.events.get_nowait()
+            event = self.events.get_nowait()
+            if batch and batch[-1][0] == "partial" and event[0] in ("partial", "commit"):
+                batch.pop()
+            batch.append(event)
+        for kind, value in batch:
             if kind == "shortcut":
                 self.toggle(value)
             elif kind == "notice":
                 self.notice = value
             elif kind == "ready" and not self.stop.is_set():
                 self.state.set("錄音中 · " + value)
-                if self.target:
+                if self.target and not self.inline:
                     self.caption.display(self.target, "錄音中 · 再按 F8 完成輸入")
             elif kind == "partial":
                 self.live.set(value)
-                if self.target and not self.stop.is_set():
+                if self.inline:
+                    self.update_inline(join_segments(self.parts + [value]))
+                elif self.target and not self.stop.is_set():
                     self.caption.display(self.target, value or "錄音中…")
             elif kind == "commit":
                 self.live.set("")
                 if value:
                     self.parts.append(value)
-                    if self.target and not self.stop.is_set():
+                    if not self.inline and self.target and not self.stop.is_set():
                         self.caption.display(self.target, value)
                     self.text.configure(state="normal")
                     prefix = self.text.get("end-2c", "end-1c")
@@ -451,6 +468,8 @@ class Window:
                     self.text.edit_separator()
                     self.text.see("end")
                     self.text.configure(state="disabled")
+                if self.inline:
+                    self.update_inline(join_segments(self.parts))
             elif kind == "done":
                 self.stop = None
                 self.text.configure(state="normal")
@@ -458,10 +477,15 @@ class Window:
                 self.dictionary.configure(state="normal")
                 self.language_button.configure(state="normal")
                 self.review.configure(state="normal")
+                self.inline_option.configure(state="normal")
                 status = "錄音中斷 · " + value if value else "已停止，可直接修改文字"
                 if self.target:
                     text = join_segments(self.parts)
-                    if not value and not self.closing:
+                    if self.inline:
+                        if not value:
+                            self.update_inline(text)
+                            status = self.interrupted or ("已完成欄內輸入" if text else "沒有辨識到語音")
+                    elif not value and not self.closing:
                         if text:
                             try:
                                 self.target.insert(text, self.paste)
@@ -470,8 +494,10 @@ class Window:
                                 status = str(exc)
                         else:
                             status = "沒有辨識到語音"
-                    self.caption.display(self.target, " · ".join(filter(None, [status, self.notice])))
-                    self.caption_timer = self.root.after(2400, self.caption.hide)
+                    if not self.inline or self.interrupted or value:
+                        self.caption.display(self.target, " · ".join(filter(None, [status, self.notice])))
+                        self.caption_timer = self.root.after(2400, self.caption.hide)
+                    self.inline = None
                     self.target = None
                 self.state.set(" · ".join(filter(None, [status, self.notice])))
                 if self.closing:
@@ -479,6 +505,15 @@ class Window:
                     if self.closing:
                         return
         self.root.after(50, self.poll)
+
+    def update_inline(self, text):
+        if self.interrupted:
+            return
+        try:
+            self.inline.update(text)
+        except (ValueError, COMError, OSError, AttributeError):
+            self.interrupted = "欄位或游標已變動，已停止欄內更新；定稿保留在小窗"
+            self.caption.display(self.target, self.interrupted)
 
     def close(self):
         if self.stop is not None:

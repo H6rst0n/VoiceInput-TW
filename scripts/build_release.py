@@ -18,6 +18,8 @@ def copy(source, destination):
 
 
 def build():
+    from comtypes.client import GetModule
+    GetModule("UIAutomationCore.dll")
     subprocess.run([sys.executable, str(ROOT / "source/models.py"), "--verify"], check=True)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
@@ -27,7 +29,8 @@ def build():
             sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--noupx",
             "--name", "VoiceInput-TW", "--specpath", str(staging), "--distpath", str(staging),
             "--workpath", str(staging / "build"), "--collect-all", "sherpa_onnx",
-            "--collect-data", "opencc", str(ROOT / "source/voice.py"),
+            "--collect-data", "opencc", "--hidden-import", "comtypes.gen.UIAutomationClient",
+            str(ROOT / "source/voice.py"),
         ], check=True)
         app = staging / "VoiceInput-TW"
         for name in ("README.md", "LICENSE", "models.lock.json", "examples/常用詞.txt"):
@@ -42,7 +45,7 @@ def build():
         for path in (python_root / "tcl").glob("tk*/license.terms"):
             copy(path, notices / "Tk.txt")
         for package in ("numpy", "sherpa-onnx", "sherpa-onnx-core", "sounddevice", "cffi",
-                        "pycparser", "opencc-python-reimplemented", "pyinstaller"):
+                        "pycparser", "opencc-python-reimplemented", "comtypes", "pyinstaller"):
             wheel = distribution(package)
             for file in wheel.files or ():
                 if file.name.lower().startswith(("license", "copying", "notice")):

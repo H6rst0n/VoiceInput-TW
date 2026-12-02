@@ -4,6 +4,7 @@
 /*.zip
 /常用詞.txt
 /辨識語言.json
+/字幕位置.json
 /.venv/
 /build/
 /dist/

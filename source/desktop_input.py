@@ -3,6 +3,8 @@ import ctypes as c
 from ctypes import wintypes as w
 from dataclasses import dataclass
 import os
+import json
+from pathlib import Path
 import threading
 import time
 
@@ -74,6 +76,7 @@ open_clip = api(u, "OpenClipboard", w.BOOL, w.HWND)
 close_clip = api(u, "CloseClipboard", w.BOOL)
 empty_clip = api(u, "EmptyClipboard", w.BOOL)
 clip_sequence = api(u, "GetClipboardSequenceNumber", w.DWORD)
+clip_owner = api(u, "GetClipboardOwner", w.HWND)
 enum_clip = api(u, "EnumClipboardFormats", w.UINT, w.UINT)
 get_clip = api(u, "GetClipboardData", w.HANDLE, w.UINT)
 set_clip = api(u, "SetClipboardData", w.HANDLE, w.UINT, w.HANDLE)
@@ -93,6 +96,7 @@ class Paste:
         self.sequence = None
         self.deadline = 0
         self.restoring = False
+        self.sent_text = None
 
     def discard(self):
         for fmt, handle in self.backup:
@@ -101,6 +105,22 @@ class Paste:
         self.backup.clear()
         self.sequence = None
         self.restoring = False
+        self.sent_text = None
+
+    def still_ours(self):
+        if clip_sequence() == self.sequence:
+            return True
+        # Windows may synthesize CF_TEXT/CF_LOCALE on close or on the editor's read.
+        if clip_owner() != self.owner or self.sent_text is None:
+            return False
+        handle = get_clip(13)
+        ptr = lock(handle) if handle else None
+        if not ptr:
+            return False
+        try:
+            return c.wstring_at(ptr) == self.sent_text
+        finally:
+            unlock(handle)
 
     def restore(self, force=False):
         if self.sequence is None:
@@ -110,7 +130,7 @@ class Paste:
         if not open_clip(self.owner):
             return False
         try:
-            if clip_sequence() == self.sequence:
+            if self.still_ours():
                 if not self.restoring and not empty_clip():
                     return False
                 self.restoring = True
@@ -156,6 +176,7 @@ class Paste:
             if not set_clip(13, owned):
                 raise ValueError("無法放入剪貼簿；文字保留在小窗")
             owned = None  # transferred to Windows
+            self.sent_text = text
             self.sequence = clip_sequence()
             self.deadline = time.monotonic() + 1.2
         finally:
@@ -242,28 +263,115 @@ class Hotkey:
             self.thread.join(timeout=1)
 
 
+class PaintInfo(c.Structure):
+    _fields_ = [("dc", w.HDC), ("erase", w.BOOL), ("rect", w.RECT), ("restore", w.BOOL),
+                ("update", w.BOOL), ("reserved", w.BYTE * 32)]
+
+
 class Caption:
-    def __init__(self):
-        # NOACTIVATE | TOOLWINDOW | LAYERED | TRANSPARENT: never steal the caret or mouse.
-        self.hwnd = create_window(0x080800A0, "STATIC", "", 0x80800081, 0, 0, 0, 0,
+    def __init__(self, position_file=None):
+        self.path = Path(position_file) if position_file else None
+        self.position = None
+        try:
+            point = json.loads(self.path.read_text("utf-8")) if self.path else None
+            if isinstance(point, list) and len(point) == 2 and all(type(n) is int and abs(n)<100000 for n in point):
+                self.position = tuple(point)
+        except (OSError, ValueError):
+            pass
+        self.drag = None
+        self.text = ""
+        self.hwnd = create_window(0x08000080, "STATIC", "", 0x80000100, 0, 0, 0, 0,
                                   None, None, None, None)
         if not self.hwnd:
             raise c.WinError(c.get_last_error())
-        alpha(self.hwnd, 0, 248, 2)
-        message(self.hwnd, 0x0030, stock(17), 0)
+        self.rect = api(u, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        self.cursor = api(u, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+        self.capture = api(u, "SetCapture", w.HWND, w.HWND)
+        self.invalidate = api(u, "InvalidateRect", w.BOOL, w.HWND, c.POINTER(w.RECT), w.BOOL)
+        self.draw = api(u, "DrawTextW", c.c_int, w.HDC, w.LPCWSTR, c.c_int, c.POINTER(w.RECT), w.UINT)
+        self.paint_start = api(u, "BeginPaint", w.HDC, w.HWND, c.POINTER(PaintInfo))
+        self.paint_end = api(u, "EndPaint", w.BOOL, w.HWND, c.POINTER(PaintInfo))
+        self.fill = api(u, "FillRect", c.c_int, w.HDC, c.POINTER(w.RECT), w.HBRUSH)
+        self.select = api(g, "SelectObject", w.HANDLE, w.HDC, w.HANDLE)
+        self.color = api(g, "SetTextColor", w.DWORD, w.HDC, w.DWORD)
+        self.bk_mode = api(g, "SetBkMode", c.c_int, w.HDC, c.c_int)
+        self.round_rect = api(g, "CreateRoundRectRgn", w.HANDLE, *([c.c_int] * 6))
+        self.apply_region = api(u, "SetWindowRgn", c.c_int, w.HWND, w.HANDLE, w.BOOL)
+        self.monitor_point = api(u, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
+        font = api(g, "CreateFontW", w.HANDLE, *([c.c_int]*5), *([w.DWORD]*8), w.LPCWSTR)
+        self.font = font(-19,0,0,0,500,0,0,0,1,0,0,5,0,"Microsoft JhengHei UI")
+        self.small = font(-14,0,0,0,600,0,0,0,1,0,0,5,0,"Microsoft JhengHei UI")
+        self.brush = api(g, "CreateSolidBrush", w.HBRUSH, w.DWORD)(0x36291F)
+        self.callback = c.WINFUNCTYPE(c.c_ssize_t,w.HWND,w.UINT,w.WPARAM,w.LPARAM)(self.handle)
+        self.set_proc = api(u, "SetWindowLongPtrW", c.c_void_p,w.HWND,c.c_int,c.c_void_p)
+        self.call_proc = api(u, "CallWindowProcW", c.c_ssize_t,c.c_void_p,w.HWND,w.UINT,w.WPARAM,w.LPARAM)
+        self.original = self.set_proc(self.hwnd,-4,c.cast(self.callback,c.c_void_p))
+        self.width, self.height = 480, 88
+
+    def handle(self, hwnd, msg, wp, lp):
+        if msg == 0x21:  # WM_MOUSEACTIVATE
+            return 3
+        if msg == 0x14:
+            return 1
+        if msg == 0x0F:
+            info = PaintInfo()
+            dc = self.paint_start(hwnd,c.byref(info))
+            self.fill(dc,c.byref(info.rect),self.brush)
+            self.bk_mode(dc,1)
+            previous = self.select(dc,self.small)
+            self.color(dc,0xCDD999)
+            self.draw(dc,"●  語音輸入",-1,c.byref(w.RECT(16,9,self.width-50,29)),0x820)
+            self.color(dc,0xA99D8B)
+            self.draw(dc,"⠿",-1,c.byref(w.RECT(self.width-32,8,self.width-9,30)),0x820)
+            self.select(dc,self.font)
+            self.color(dc,0xFAF7F3)
+            self.draw(dc,self.text,-1,c.byref(w.RECT(16,31,self.width-16,self.height-5)),0x810)
+            self.select(dc,previous)
+            self.paint_end(hwnd,c.byref(info))
+            return 0
+        if msg in (0x201,0x200,0x202):
+            pos, rect = w.POINT(), w.RECT()
+            self.cursor(c.byref(pos))
+            self.rect(hwnd,c.byref(rect))
+            if msg == 0x201:
+                self.drag = (pos.x-rect.left,pos.y-rect.top)
+                self.capture(hwnd)
+            elif self.drag and msg == 0x200:
+                self.position = (pos.x-self.drag[0],pos.y-self.drag[1])
+                set_pos(hwnd,-1,*self.position,0,0,0x11)
+            elif self.drag and msg == 0x202:
+                self.drag = None
+                u.ReleaseCapture()
+                if self.position and self.path:
+                    try:
+                        self.path.write_text(json.dumps(self.position),"utf-8")
+                    except OSError:
+                        pass
+            return 0
+        return self.call_proc(self.original,hwnd,msg,wp,lp)
 
     def display(self, target, text):
         info = MonitorInfo(size=c.sizeof(MonitorInfo))
-        if not monitor_info(monitor_of(target.window, 2), c.byref(info)):
+        monitor = self.monitor_point(w.POINT(*self.position),2) if self.position else monitor_of(target.window,2)
+        if not monitor_info(monitor, c.byref(info)):
             return
         bounds = info.work
-        width = min(640, bounds.right - bounds.left - 20)
-        x = (bounds.left + bounds.right - width) // 2
-        set_text(self.hwnd, text[-100:])
-        set_pos(self.hwnd, -1, x, bounds.bottom - 90, width, 62, 0x0050)
+        self.width = min(480, bounds.right - bounds.left)
+        x,y = self.position or ((bounds.left + bounds.right-self.width)//2,bounds.bottom-self.height-22)
+        x = max(bounds.left,min(bounds.right-self.width,x))
+        y = max(bounds.top,min(bounds.bottom-self.height,y))
+        self.text = ("…" + text[-41:]) if len(text)>42 else text
+        region = self.round_rect(0,0,self.width+1,self.height+1,22,22)
+        if not self.apply_region(self.hwnd,region,False):
+            delete_object(region)
+        set_pos(self.hwnd,-1,x,y,self.width,self.height,0x0050)
+        self.invalidate(self.hwnd,None,False)
 
     def hide(self):
         show(self.hwnd, 0)
 
     def close(self):
+        self.set_proc(self.hwnd,-4,self.original)
         destroy(self.hwnd)
+        for obj in (self.font,self.small,self.brush):
+            delete_object(obj)
