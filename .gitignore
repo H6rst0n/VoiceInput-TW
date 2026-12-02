@@ -1,0 +1,14 @@
+/model/
+/_internal/
+/*.exe
+/*.zip
+/常用詞.txt
+/辨識語言.json
+/.venv/
+/build/
+/dist/
+__pycache__/
+*.pyc
+*.spec
+/source/licenses/
+/使用說明.txt

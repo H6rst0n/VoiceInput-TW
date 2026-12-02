@@ -1,0 +1,5 @@
+sherpa-onnx==2.0.3
+sherpa-onnx-core==2.0.3
+numpy==2.4.6
+sounddevice==0.5.6
+opencc-python-reimplemented==0.1.7
