@@ -14,9 +14,9 @@ import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 from opencc import OpenCC
-from desktop_input import Caption, Hotkey, Paste
+from desktop_input import Caption, Hotkey, Paste, Target
 from comtypes import COMError
-from inline_input import InlineInput
+from inline_input import InlineInput, LiveDraft, resume
 from models import prepare
 from languages import NAMES, STREAMING, decode_hints, load_selection, permits_text, preview_text, save_selection
 
@@ -267,6 +267,10 @@ class Window:
         self.notice = ""
         self.caption = Caption(HOME_DIR / "字幕位置.json")
         self.inline = None
+        self.last_text = ""
+        self.last_tail = ""
+        self.last_editor = None
+        self.retry_timer = None
         self.interrupted = ""
         self.paste = Paste(self.caption.hwnd)
         self.caption_timer = None
@@ -300,6 +304,9 @@ class Window:
         self.inline_enabled = tk.BooleanVar(value=True)
         self.inline_option = ttk.Checkbutton(frame, text="在支援的輸入框內即時顯示", variable=self.inline_enabled)
         self.inline_option.pack(anchor="w", pady=(6, 0))
+        hint = ("F9 補入最近一次口述 · 可先選取要替換的字"
+                if self.hotkey.recover else "F9 無法使用 · 可在小窗選取文字複製")
+        ttk.Label(frame, text=hint).pack(anchor="w", pady=(4, 0))
         ttk.Button(bar, text="複製全文", command=self.copy).pack(side="right")
         ttk.Label(frame, textvariable=self.state, wraplength=580).pack(anchor="w", pady=(12, 4))
         ttk.Label(frame, textvariable=self.live, foreground="#085e64",
@@ -392,8 +399,8 @@ class Window:
             self.stop.set()
             self.button.configure(state="disabled")
             self.state.set("正在收尾…")
-            if self.target and not self.inline:
-                self.caption.display(self.target, "正在完成辨識…")
+            self.caption.phase = "正在收尾…"
+            self.caption.display(self.target)
             return
         if self.caption_timer:
             self.root.after_cancel(self.caption_timer)
@@ -401,12 +408,13 @@ class Window:
         self.caption.hide()
         self.target = target if target and target.external else None
         self.inline = InlineInput.open(self.target, self.paste) if self.inline_enabled.get() else None
+        self.draft = LiveDraft(self.inline) if self.inline else None
         self.interrupted = ""
         self.parts = []
         self.notice = ""
         self.live.set("")
-        if self.target and not self.inline:
-            self.caption.display(self.target, "正在準備麥克風…")
+        self.caption.phase = "準備麥克風…"
+        self.caption.display(self.target)
         self.stop = threading.Event()
         self.dictionary.configure(state="disabled")
         self.language_button.configure(state="disabled")
@@ -444,12 +452,14 @@ class Window:
         for kind, value in batch:
             if kind == "shortcut":
                 self.toggle(value)
+            elif kind == "recover":
+                self.recover(value)
             elif kind == "notice":
                 self.notice = value
             elif kind == "ready" and not self.stop.is_set():
                 self.state.set("錄音中 · " + value)
-                if self.target and not self.inline:
-                    self.caption.display(self.target, "錄音中 · 再按 F8 完成輸入")
+                self.caption.phase = "錄音中 · F8 停止"
+                self.caption.display(self.target)
             elif kind == "partial":
                 self.live.set(value)
                 if self.inline:
@@ -471,6 +481,7 @@ class Window:
                 if self.inline:
                     self.update_inline(join_segments(self.parts))
             elif kind == "done":
+                self.cancel_retry()
                 self.stop = None
                 self.text.configure(state="normal")
                 self.button.configure(text="開始說話  F8", state="normal")
@@ -479,26 +490,48 @@ class Window:
                 self.review.configure(state="normal")
                 self.inline_option.configure(state="normal")
                 status = "錄音中斷 · " + value if value else "已停止，可直接修改文字"
+                text = join_segments(self.parts)
+                if text:
+                    self.last_text = text
+                    self.last_tail = text
+                    self.last_editor = self.inline
+                self.caption.phase = "錄音中斷" if value else "已停止錄音"
+                self.caption.hide()
                 if self.target:
-                    text = join_segments(self.parts)
                     if self.inline:
                         if not value:
                             self.update_inline(text)
+                            if self.interrupted and text and not self.closing:
+                                try:
+                                    if resume(self.inline, self.draft.remaining(text)):
+                                        self.interrupted = ""
+                                        self.caption.hide()
+                                except (ValueError, COMError, OSError, AttributeError):
+                                    pass
                             status = self.interrupted or ("已完成欄內輸入" if text else "沒有辨識到語音")
+                        if text:
+                            self.last_tail = self.draft.remaining(text)
                     elif not value and not self.closing:
                         if text:
                             try:
-                                self.target.insert(text, self.paste)
+                                self.insert_last(self.target)
                                 status = "已送出文字"
-                            except ValueError as exc:
-                                status = str(exc)
+                            except (ValueError, COMError, OSError, AttributeError):
+                                status = "未確認輸入 · 選取殘留文字後按 F9 補入"
                         else:
                             status = "沒有辨識到語音"
                     if not self.inline or self.interrupted or value:
                         self.caption.display(self.target, " · ".join(filter(None, [status, self.notice])))
                         self.caption_timer = self.root.after(2400, self.caption.hide)
                     self.inline = None
+                    self.draft = None
                     self.target = None
+                elif value:
+                    self.caption.display(None, value)
+                    self.caption_timer = self.root.after(2400, self.caption.hide)
+                if not self.caption_timer:
+                    self.caption.display(None)
+                    self.caption_timer = self.root.after(1000, self.caption.hide)
                 self.state.set(" · ".join(filter(None, [status, self.notice])))
                 if self.closing:
                     self.close()
@@ -506,14 +539,69 @@ class Window:
                         return
         self.root.after(50, self.poll)
 
+    def cancel_retry(self):
+        if self.retry_timer:
+            self.root.after_cancel(self.retry_timer)
+            self.retry_timer = None
+
     def update_inline(self, text):
-        if self.interrupted:
+        self.cancel_retry()
+        if not self.interrupted:
+            try:
+                if not self.draft.update(text, final=self.stop is None):
+                    if self.stop is None:
+                        raise ValueError("欄位仍在編輯")
+                    if not self.stop.is_set():
+                        if self.caption.phase != "錄音中 · 等待編輯":
+                            self.caption.phase = "錄音中 · 等待編輯"
+                            self.caption.display(self.target)
+                        self.retry_timer = self.root.after(120, self.update_inline, text)
+                elif self.caption.phase == "錄音中 · 等待編輯":
+                    self.caption.phase = "錄音中 · F8 停止"
+                    self.caption.display(self.target)
+                return
+            except (ValueError, COMError, OSError, AttributeError):
+                self.interrupted = "已停止欄內更新 · 選取殘留文字後按 F9 補入"
+                if self.stop and not self.stop.is_set():
+                    self.caption.phase = "錄音中 · F8 停止"
+                    self.state.set("錄音中 · 已切換至浮動字幕")
+        self.caption.display(self.target, text or self.interrupted)
+
+    def insert_last(self, target):
+        if not target.external or target != Target.current():
+            raise ValueError("輸入焦點已變動")
+        editor = InlineInput.open(target, self.paste)
+        self.last_tail = self.last_text
+        if editor:
+            self.last_editor = editor
+            editor.update(self.last_text)
+        else:
+            target.insert(self.last_text, self.paste)
+            self.last_editor = None
+
+    def recover(self, target):
+        if self.closing or self.editor_window:
             return
-        try:
-            self.inline.update(text)
-        except (ValueError, COMError, OSError, AttributeError):
-            self.interrupted = "欄位或游標已變動，已停止欄內更新；定稿保留在小窗"
-            self.caption.display(self.target, self.interrupted)
+        if self.stop is not None:
+            self.state.set("請先按 F8 完成口述，再按 F9 補入")
+            return
+        if not self.last_text:
+            status = "尚無可補入的口述"
+        elif not target.external or target != Target.current():
+            status = "請先點選目標輸入框，再按 F9"
+        else:
+            try:
+                if not self.last_editor or not resume(self.last_editor, self.last_tail):
+                    self.insert_last(target)
+                status = "已補入最近一次口述"
+            except (ValueError, COMError, OSError, AttributeError):
+                status = "請檢查欄位 · 可選取殘留文字後按 F9 重試"
+        self.state.set(status)
+        if self.caption_timer:
+            self.root.after_cancel(self.caption_timer)
+        self.caption.phase = "補入口述 · F9"
+        self.caption.display(target, status)
+        self.caption_timer = self.root.after(2200, self.caption.hide)
 
     def close(self):
         if self.stop is not None:

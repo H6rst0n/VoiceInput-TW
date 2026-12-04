@@ -88,6 +88,10 @@ free = api(k, "GlobalFree", w.HANDLE, w.HANDLE)
 delete_object = api(g, "DeleteObject", w.BOOL, w.HANDLE)
 
 
+class ClipboardUnavailable(ValueError):
+    """Raised only before any paste keystrokes have been sent."""
+
+
 class Paste:
     """Use a real paste in web/IME editors, restoring the clipboard after consumption."""
     def __init__(self, owner):
@@ -147,7 +151,7 @@ class Paste:
 
     def insert(self, target, text):
         if not self.restore(force=True) or not open_clip(self.owner):
-            raise ValueError("剪貼簿忙碌；文字保留在小窗")
+            raise ClipboardUnavailable("剪貼簿忙碌")
         owned = None
         try:
             fmt = 0
@@ -157,11 +161,11 @@ class Paste:
                     break
                 # These handles have special ownership rules and cannot be safely cloned here.
                 if fmt in (3, 14, 0x80, 0x83, 0x8E) or 0x200 <= fmt < 0x400:
-                    raise ValueError("剪貼簿有特殊格式，已保留原內容；文字可從小窗複製")
+                    raise ClipboardUnavailable("剪貼簿有特殊格式")
                 data = get_clip(fmt)
                 clone = duplicate(data, fmt, 0) if data else None
                 if not clone:
-                    raise ValueError("無法備份現有剪貼簿；文字保留在小窗")
+                    raise ClipboardUnavailable("無法備份現有剪貼簿")
                 self.backup.append((fmt, clone))
             payload = (text + "\0").encode("utf-16-le")
             owned = alloc(2, len(payload))
@@ -233,7 +237,20 @@ class Target:
             if not bounded_message(self.control, 0xC2, 1, c.addressof(buffer), 2, 1000, c.byref(result)):
                 raise ValueError("輸入欄位未回應；全文保留在小窗")
             return
-        paste.insert(self, text)
+        try:
+            paste.insert(self, text)
+        except ClipboardUnavailable:
+            if any(ord(char) < 32 for char in text):
+                raise
+            units = memoryview(text.encode("utf-16-le")).cast("H")
+            keys = (Input * (2 * len(units)))()
+            for i, unit in enumerate(units):
+                for j, flags in enumerate((4, 6)):  # KEYEVENTF_UNICODE, down and up
+                    event = keys[2*i+j]
+                    event.type = 1
+                    event.payload.keyboard = Keyboard(0, unit, flags, 0, 0)
+            if self != Target.current() or send_input(len(keys), keys, c.sizeof(Input)) != len(keys):
+                raise ValueError("無法確認輸入，請檢查欄位")
 
 
 class Hotkey:
@@ -247,15 +264,19 @@ class Hotkey:
     def listen(self):
         self.id = thread_id()
         self.active = bool(register(None, 1, 0x4000, 0x77))  # MOD_NOREPEAT, F8
+        self.recover = self.active and bool(register(None, 2, 0x4000, 0x78))  # F9
         self.ready.set()
         if self.active:
             msg = w.MSG()
             try:
                 while get_message(c.byref(msg), None, 0, 0) > 0:
-                    if msg.message == 0x0312 and msg.wParam == 1:
-                        self.events.put(("shortcut", Target.current()))
+                    if msg.message == 0x0312:
+                        kind = "shortcut" if msg.wParam == 1 else "recover"
+                        self.events.put((kind, Target.current()))
             finally:
                 unregister(None, 1)
+                if self.recover:
+                    unregister(None, 2)
 
     def close(self):
         if self.active:
@@ -280,6 +301,8 @@ class Caption:
             pass
         self.drag = None
         self.text = ""
+        self.phase = ""
+        self.compact = False
         self.hwnd = create_window(0x08000080, "STATIC", "", 0x80000100, 0, 0, 0, 0,
                                   None, None, None, None)
         if not self.hwnd:
@@ -319,13 +342,16 @@ class Caption:
             self.fill(dc,c.byref(info.rect),self.brush)
             self.bk_mode(dc,1)
             previous = self.select(dc,self.small)
-            self.color(dc,0xCDD999)
-            self.draw(dc,"●  語音輸入",-1,c.byref(w.RECT(16,9,self.width-50,29)),0x820)
+            self.color(dc,0x83A1FF if self.phase.startswith("錄音中") else 0xCDD999)
+            self.draw(dc,"●",-1,c.byref(w.RECT(13,10,30,32)),0x820)
+            self.color(dc,0xFAF7F3)
+            self.draw(dc,self.phase or "語音輸入",-1,c.byref(w.RECT(34,10,self.width-30,32)),0x820)
             self.color(dc,0xA99D8B)
             self.draw(dc,"⠿",-1,c.byref(w.RECT(self.width-32,8,self.width-9,30)),0x820)
-            self.select(dc,self.font)
-            self.color(dc,0xFAF7F3)
-            self.draw(dc,self.text,-1,c.byref(w.RECT(16,31,self.width-16,self.height-5)),0x810)
+            if not self.compact:
+                self.select(dc,self.font)
+                self.color(dc,0xFAF7F3)
+                self.draw(dc,self.text,-1,c.byref(w.RECT(16,31,self.width-16,self.height-5)),0x810)
             self.select(dc,previous)
             self.paint_end(hwnd,c.byref(info))
             return 0
@@ -350,13 +376,16 @@ class Caption:
             return 0
         return self.call_proc(self.original,hwnd,msg,wp,lp)
 
-    def display(self, target, text):
+    def display(self, target, text=""):
+        self.compact = not text
         info = MonitorInfo(size=c.sizeof(MonitorInfo))
-        monitor = self.monitor_point(w.POINT(*self.position),2) if self.position else monitor_of(target.window,2)
+        window = target.window if target else foreground()
+        monitor = self.monitor_point(w.POINT(*self.position),2) if self.position else monitor_of(window,2)
         if not monitor_info(monitor, c.byref(info)):
             return
         bounds = info.work
-        self.width = min(480, bounds.right - bounds.left)
+        self.width = min(196 if self.compact else 480, bounds.right - bounds.left)
+        self.height = 40 if self.compact else 88
         x,y = self.position or ((bounds.left + bounds.right-self.width)//2,bounds.bottom-self.height-22)
         x = max(bounds.left,min(bounds.right-self.width,x))
         y = max(bounds.top,min(bounds.bottom-self.height,y))
